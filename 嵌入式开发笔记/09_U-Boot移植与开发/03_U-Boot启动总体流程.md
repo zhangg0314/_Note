@@ -209,9 +209,9 @@ Tzsw @2111
 >
 > 参考U-Boot源码根目录下的**README**。
 
-### 1.整体流程概述
+### 1.整体流程
 
-此流程板卡预设的启动流程，即硬件板卡正常启动时应遵循的标准步骤。该启动流程对两类程序均适用 ——**SPL（Secondary Program Loader，二级程序加载器）** 和 **U-Boot proper（标准 U-Boot 程序）**，且二者需遵循相同规则。
+此流程为板卡预设的启动流程，是硬件板卡正常启动时应遵循的标准步骤。该启动流程对两类程序均适用 ——**SPL（Secondary Program Loader，二级程序加载器）** 和 **U-Boot proper（标准 U-Boot 程序）**，且二者需遵循相同规则。
 
 ```c
 //U-Boot（包括 SPL 和主 U-Boot）的板级初始化遵循统一规则，核心流程为：
@@ -232,9 +232,9 @@ Tzsw @2111
   - **SPL**
     若定义 `CONFIG_SPL_STACK_R`，栈和 `global_data` 会被迁移到 `CONFIG_SPL_STACK_R_ADDR` 下方。
   - **主 U-Boot**
-    整个 U-Boot 镜像被重定位到内存顶部。
+    整个 U-Boot 镜像被重定位到DDR内存顶部。
 
-### 3.三大核心函数
+### 3.三大函数
 
 #### 1.lowlevel_init()
 
@@ -249,34 +249,23 @@ Tzsw @2111
    几乎不需要自定义实现这个函数，通常使用默认实现
 4. **执行要求**
    需要正常返回，不能在此处终止执行流程。
-
-注意事项：
-
-旧版教程（U-Boot 1.1.6 ~ 2012.04，S3C2440 / mini2440）中，`lowlevel_init` 承担着时钟与 SDRAM 初始化；而新版 README 规定 `must not set up SDRAM or use console`。
-
-| 维度                | 老 U-Boot                | 新U-Boot                                |
-| ------------------- | ------------------------ | --------------------------------------- |
-| SPL                 | 无                       | 有，xPL 框架                            |
-| SDRAM 初始化        | `lowlevel_init`          | SPL / `board_init_f()` 的 `dram_init()` |
-| 代码运行位置        | Steppingstone 片内 4KB   | SPL 的 SRAM，随后 DDR                   |
-| `lowlevel_init`作用 | 时钟 + SDRAM + UART/NAND | 基本为空函数                            |
-
-老版本Uboot没有 SPL，代码运行于片内 4KB Steppingstone，此时无栈、无 `global_data`、BSS 未清，且必须重定位到 SDRAM 才能继续执行。而老版本的`cpu_init_crit` 的注释明确指出：内存时序与板级相关，必须在重定位之前完成配置。因此 SDRAM 初始化被纳入 `lowlevel_init`，属平台约束下的必然结果，而非设计选择。2012 年 MINI2440 合入主分支时曾就此讨论：有人提出将 SDRAM 初始化移至 `dram_init()` / `board_early_init_f()`，而patch 作者以重定位前必须完成时序配置、C 代码运行前必须存在栈为由拒绝，最终维持原方案。部分 mini2440 版本改用 `CONFIG_SKIP_LOWLEVEL_INIT`（“We don't use lowlevel_init”）绕过该函数。官方对在 `lowlevel_init` 中执行 SDRAM 初始化的定性，见 commit `db910353`。
+5. **注意事项**
+   旧版教程（U-Boot 1.1.6 ~ 2012.04，S3C2440 / mini2440）中，`lowlevel_init` 承担着时钟与 SDRAM 初始化；而新版 README 规定 `must not set up SDRAM or use console`。老版本Uboot没有 SPL，代码运行于片内 4KB Steppingstone，此时无栈、无 `global_data`、BSS 未清，且必须重定位到 SDRAM 才能继续执行，且老版本的`cpu_init_crit` 的注释明确指出：内存时序与板级相关，必须在重定位之前完成配置。因此 SDRAM 初始化被纳入 `lowlevel_init`，属平台约束下的必然结果，而非设计选择。2012 年 MINI2440 合入主分支时曾就此讨论：有人提出将 SDRAM 初始化移至 `dram_init()` / `board_early_init_f()`，而patch 作者以重定位前必须完成时序配置、C 代码运行前必须存在栈为由拒绝，最终维持原方案。
 
 #### 2.board_init_f()
 
 1. **核心作用**
    为`board_init_r()`函数的运行做准备，重点初始化 SDRAM（同步动态随机存储器）和串行 UART（通用异步收发传输器），使硬件达到可运行后续初始化程序的状态。
 2. **运行环境**
-   - 可以访问`global_data`（全局数据结构GD，通常通过一个宏定义如 `DECLARE_GLOBAL_DATA_PTR`访问，本质上是一个指向 SRAM 中特定位置的指针，而不属于传统意义上的全局变量
+   - 可以访问`global_data`（全局数据结构GD，通常通过一个宏定义如 `DECLARE_GLOBAL_DATA_PTR`访问，本质上是一个指向 SRAM 中特定位置的指针，而不属于传统意义上的全局变量）
    - 栈（stack）位于 SRAM（静态随机存储器）中
    - BSS 段（未初始化的全局变量区域）不可用，因此不能使用全局变量或静态变量，只能使用栈变量和`global_data`
-3. **无SPL 相关说明**
+3. **非 SPL 情况（普通 U-Boot）**
    - 会调用`dram_init()`来初始化 DRAM（动态随机存储器）
    - 若在 SPL（Secondary Program Loader，次级程序加载器）中已完成 DRAM 初始化，此函数可什么都不做
-4. **SPL 相关说明**
+4. **SPL 情况（SPL 专用说明）**
    - 可根据需要用自定义版本覆盖整个`board_init_f()`函数
-   - 在极端情况下可在此处调用`preloader_console_init()`
+   - 在极端情况下可在此处调用`preloader_console_init()`，用于尽早输出串口信息
    - 需完成 SDRAM 初始化以及 UART 工作所需的所有设置
    - 无需清理 BSS 段，这部分工作会由`crt0.S`完成
    - 必须正常返回，不能直接调用`board_init_r()`
@@ -296,15 +285,15 @@ Tzsw @2111
   - 可在此处调用 `preloader_console_init()`（通常通过开启 `CONFIG_SPL_BOARD_INIT` 并实现 `spl_board_init()` 函数来完成）
   - 负责加载 U-Boot 主程序，或在 falcon 模式下直接加载 Linux 内核
 
-### 4.SPL与U-Boot 差异
+### 4.SPL与U-Boot 对比
 
-|      维度      |                             SPL                              |                  主 U-Boot                   |
-| :------------: | :----------------------------------------------------------: | :------------------------------------------: |
-| **初始化流程** | 遵循相同的三阶段函数（`lowlevel_init` → `board_init_f` → `board_init_r`） |                     同上                     |
-|  **代码路径**  |              通常有独立代码路径（`spl/` 目录）               |     主代码路径（`common/`、`board/` 等）     |
-|  **核心目标**  |       快速初始化 SDRAM 和串口，加载主 U-Boot 或 Linux        | 完成完整初始化，提供命令行交互，启动操作系统 |
-|  **资源限制**  |               体积小，依赖 SRAM 运行，功能精简               |  功能丰富，依赖 SDRAM 运行，可使用全局变量   |
-|   **重定位**   |              栈和 `global_data` 可迁移到 SDRAM               |           整个镜像重定位到内存顶部           |
+|     维度     |                             SPL                              |                  主 U-Boot                   |
+| :----------: | :----------------------------------------------------------: | :------------------------------------------: |
+|  **初始化**  | 遵循三阶段函数（`lowlevel_init` → `board_init_f` → `board_init_r`） |                遵循三阶段函数                |
+| **代码路径** |              通常有独立代码路径（`spl/` 目录）               |     主代码路径（`common/`、`board/` 等）     |
+| **核心目标** |       快速初始化 SDRAM 和串口，加载主 U-Boot 或 Linux        | 完成完整初始化，提供命令行交互，启动操作系统 |
+| **资源限制** |               体积小，依赖 SRAM 运行，功能精简               |  功能丰富，依赖 SDRAM 运行，可使用全局变量   |
+|  **重定位**  |              栈和 `global_data` 可迁移到 SDRAM               |           整个镜像重定位到内存顶部           |
 
 ### 5.SPL 栈的迁移（CONFIG_SPL_STACK_R）
 
