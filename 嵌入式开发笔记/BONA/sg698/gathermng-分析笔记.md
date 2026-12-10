@@ -355,31 +355,42 @@ MONTH:
 
 ---
 
-## 6.`SplitOad()` — OAD分片算法
+## 6. `SplitOad()`：698.45 表的 OAD 分片
 
-**目的**: 698协议响应不超过 ~255 字节，需将OAD列表分组。
+`gathermng` 按 OAD 原顺序累计权重。下一个 OAD 放不下时，结束本片，从这个 OAD 开始下一片。权重总和**等于上限时仍然能放入**。权重用于估算响应大小，代码没有逐项计算实际报文字节数。
 
-```cpp
-SplitOad(vtSplitOad, OadArray[], ArrayNum, relatedOadNum, SplitNum):
-  nStart = ArrayNum - relatedOadNum
-  nCount = 0, RemaidNum = relatedOadNum, i = 0
+| 判断条件（按顺序匹配） | 权重 |
+| --- | ---: |
+| `(OAD & 0x00000F00) == 0x00000400`，排除 `20010400` | 2 |
+| OI 为 `1010`、`1020`、`1030`、`1040` | 3 |
+| OI 为 `0000`、`0010`、`0020`、…、`0080` | 2 |
+| 其余 OAD | 1 |
 
-  while i < SplitNum && RemaidNum > 0:
-    oad = OadArray[nStart + nCount]
-    if 高精度项 (0x00000400): i += 2
-    else if 需量项 (0x10/0x20/0x30/0x40xxxxx): i += 3
-    else if 长数据项 (0x00~0x80xxxxxx): i += 2
-    else: i += 1
+`GetSplitswitch()` 默认上限为 20。从 `/mtdpart1/oadsplitswitch` 读取一个原始字节，限制在 3～20。例如设为 3 应写单字节 `0x03`；文本 `3` 读成 `0x33`，最终被限制为 20。部分分支会覆盖它：黑龙江或英文版测试模式取 4，交流采样表取 `0xff`，按时标间隔采集的 `Link_34` 载波表取 3。
 
-    if i < SplitNum: nCount++, RemaidNum--
+### 实例字段和组帧
 
-  nSplitOad = (nStart << 8) | nCount  // 高16位=起始下标, 低8位=本组OAD数
-  vtSplitOad.push_back(nSplitOad)
+每片调用一次 `AddInstance()`，保存 `splitoad = (起始下标 << 8) | OAD 个数`。第 8～15 位是起始下标，低 8 位是个数。实例另用 `csdlstpos` 记录当前 CSD 的位置。
 
-  if RemaidNum > 0: 递归处理剩余 OAD
-```
+- **采集当前数据（类型 0）**：把各条 `csdlist[k].value[0]` 摊成一个列表；分片下标是这个列表的位置。执行端按范围取普通属性，多个 OAD 组 `GetRequestNormalList`，一个 OAD 组 `GetRequestNormal`。当前数据组帧还把 `splitoad=0x0001` 当作特殊值，走取全部符合条件的普通属性的分支。
+- **冻结记录**：分片下标是同一条 CSD 的 `value[]` 内部位置。通常跳过下标 0 的记录对象；常规分支发现 `20210200` 时直接从下标 2 开始，隐含它排在记录对象后面。`Check2021()` 只检查它是否存在，不会重排。执行端按范围选列，并按条件在每片的记录列里补 `20210200`。这一组帧辅助路径取列时使用 `csdlist[0]`；检查多条 CSD 的方案时要留意。湖北版类型 3 的生成分支固定从下标 1 开始。
+- **类型 3（按时标间隔）和类型 4（补抄）**：还可能先拆时间窗或生成补抄点，再对每个结果做 OAD 分片。例如 3 个时间窗各拆 2 片，共生成 6 个实例。
 
-**分片编码**: `nSplitOad = (起始CSD下标 << 8) | 本组OAD数量`
+### 当前数据分片示例
+
+假设权重上限为 3，方案依次为 `20000200、00000200、10100200、20010200、20040200`，权重为 `1、2、3、1、1`。
+
+| 实例 | splitoad | 起始下标 / 个数 | 实际抄读 OAD |
+| --- | --- | --- | --- |
+| 1 | `0x0002` | 0 / 2 | `20000200`、`00000200` |
+| 2 | `0x0201` | 2 / 1 | `10100200` |
+| 3 | `0x0302` | 3 / 2 | `20010200`、`20040200` |
+
+### 645-07 表的普通采集
+
+645-07 普通分支逐项生成实例。记录型 CSD 跳过第一项记录对象和 `20210200`。例如日冻结方案列出正向、反向有功电能，就生成两个实例：两者的 `freezetype` 都取自日冻结记录对象，`splitoad` 分别填正向、反向有功电能的完整 698 OAD。执行端按 `freezetype + splitoad` 找 645 映射。这个分支不经过 `SplitOad()`；曲线等专用分支另有规则。
+
+源码：`MeteringTaskHandle.cpp:438、526、702、1590、1667、1831`；`protocol69845.cpp:625`；`FrmProcessPub.cpp:1005`；`MeteringItem64507.cpp:493`。
 
 ---
 
@@ -642,7 +653,7 @@ msg[0] = MSG_VAL_TRANS_TASK
 | `MAX_TM_SOFTDOG_WAITE_TIME` | 60s | 喂狗间隔 |
 | `MAX_TM_PARAM_CHECK_TIME` | 5s | 参数变更检查间隔 |
 | `REORG_HOUR/MIN` | 23:30 | GuageFile 每日整理时间 |
-| `SPLIT_SWITCH_LIMIT` | 4 | OAD 分片上限 (每次最多4个普通OAD) |
+| `SPLIT_SWITCH_LIMIT` | 20 | 698.45 表每片的默认权重上限 |
 
 ---
 
@@ -652,7 +663,7 @@ msg[0] = MSG_VAL_TRANS_TASK
 |----------|------|------|
 | `/home/app/conf/flags/hunan_continue` | 存在 → PLC表跳过<3小时间隔任务 | 湖南 |
 | `/home/app/conf/instant2freeze` | 存在 → 07协议即时转冻结 | 山西 |
-| `/mtdpart1/oadsplitswitch` | OAD分片上限 (3~4) | 全局 |
+| `/mtdpart1/oadsplitswitch` | OAD 分片权重上限，读取原始单字节，限制为 3～20 | 全局 |
 | `/home/app/reboot-status` | 上电状态 '1'/'2'/'3' | 山东 |
 | `/home/app/power-time` | 断电时间戳 | 山东 |
 
@@ -813,7 +824,7 @@ g_task (何时抄) + g_meterdoc (抄谁) + g_gather (抄什么)
   tsa          → 表通信地址
   taskid       → 任务ID
   gatherid     → 方案ID
-  splitoad     → OAD分片编码 (起始CSD偏移<<8 | OAD数)
+  splitoad     → 698 分片的起始下标和个数，或 645-07 普通分支的完整 OAD
   priorit      → 优先级 1~4
   prioritygrad → 重要(1)/普通(0)
   borntm       → 实例生成时间
@@ -908,7 +919,7 @@ gathermng                          gatherexe
 ```
 
 - 两进程可独立启停, 互不阻塞
-- GuageFile 作持久化缓冲: gatherexe 暂时不可用时, 实例不丢失
+- GuageFile 作进程间实例缓冲：gatherexe 暂时不可用或仅进程重启时，未过期实例可从文件重载；写在 /tmp 的实例不保证整机重启后仍在
 - MessageQueue 仅作通知信号 (非阻塞 `IPC_NOWAIT`), 不承载实例数据
 - 参数变更时 gathermng `_exit(0)` 重启, gatherexe 不受影响继续执行当前实例
 ---
@@ -1010,46 +1021,30 @@ MINUTE 分支:
 
 ## 5.OAD 分片
 
-```
-输入:
-  OadArray = {freezeType, 正向有功, 反向有功, A相电压}
-  relatedOadNum = 3 (跳过 freezeType OAD), SplitNum = 4
+假设本例配置的权重上限为 4。日冻结记录对象在下标 0，本例未显式配置 `20210200`，从下标 1 开始分片。
 
-OAD[1]=0x00100200 (正向有功):
-  bLongItem? → Yes (0x0010在长数据集合) → 权重2
-  i=0, 0+2=2 < 4 → 收入本组, nCount=1, RemaidNum=2
-
-OAD[2]=0x00200200 (反向有功):
-  bLongItem? → Yes → 权重2
-  i=2, 2+2=4 >= 4 → 本组停止
-
-→ 分片1: nSplitOad = (1<<8)|1 = 0x0101
-
-递归: OAD[2] → 分片2: 0x0201
-递归: OAD[3] (权重1) → 分片3: 0x0301
-
-vtSplitOad = {0x0101, 0x0201, 0x0301}  (3个分片)
-```
+- 第 1 片：`00100200` 和 `00200200` 权重各为 2，合计 4，正好装满。起始下标 1、个数 2，`splitoad=0x0102`。
+- 第 2 片：`20000200` 权重为 1。起始下标 3、个数 1，`splitoad=0x0301`。
 
 ## 6. 实例入队
 
 ```
-╔════════════════╦═════════════╦═════════════╦═════════════╗
-║  字段           ║ 实例1       ║ 实例2       ║ 实例3       ║
-╠════════════════╬═════════════╬═════════════╬═════════════╣
-║  meterseq      ║ 50          ║ 50          ║ 50          ║
-║  tsa           ║ 0x3938..31  ║ 同          ║ 同          ║
-║  taskid        ║ 3           ║ 3           ║ 3           ║
-║  gatherid      ║ 8           ║ 8           ║ 8           ║
-║  splitoad      ║ 0x0101      ║ 0x0201      ║ 0x0301      ║
-║  priorit       ║ 2           ║ 2           ║ 2           ║
-║  prioritygrad  ║ 0(IMPORT)   ║ 0           ║ 0           ║
-║  freezetype    ║ 1(日冻结)   ║ 1           ║ 1           ║
-║  borntm        ║ 10:15:02    ║ 同          ║ 同          ║
-║  exestarttm    ║ 09:45:00    ║ 同          ║ 同          ║
-║  exeendtm      ║ 09:59:59    ║ 同          ║ 同          ║
-║  expiretm      ║ 09:59:59    ║ 同          ║ 同          ║
-╚════════════════╩═════════════╩═════════════╩═════════════╝
+╔════════════════╦═════════════╦═════════════╗
+║  字段           ║ 实例1       ║ 实例2       ║
+╠════════════════╬═════════════╬═════════════╣
+║  meterseq      ║ 50          ║ 50          ║
+║  tsa           ║ 0x3938..31  ║ 同          ║
+║  taskid        ║ 3           ║ 3           ║
+║  gatherid      ║ 8           ║ 8           ║
+║  splitoad      ║ 0x0102      ║ 0x0301      ║
+║  priorit       ║ 2           ║ 2           ║
+║  prioritygrad  ║ 0(IMPORT)   ║ 0           ║
+║  freezetype    ║ 1(日冻结)   ║ 1           ║
+║  borntm        ║ 10:15:02    ║ 同          ║
+║  exestarttm    ║ 09:45:00    ║ 同          ║
+║  exeendtm      ║ 09:59:59    ║ 同          ║
+║  expiretm      ║ 09:59:59    ║ 同          ║
+╚════════════════╩═════════════╩═════════════╝
 
 仅 splitoad 不同 — gatherexe 据此知道抄哪些 OAD
 ```
@@ -1063,11 +1058,11 @@ TaskSchdule() 遍历:
 CInstancePool::InitPool(0x00010001):
   → 打开 RS485 GuageFile → LoadInstanceIndex() 加载已有实例到内存索引
 
-InsertInstance({I1,I2,I3}, exelevel):
+InsertInstance({I1,I2}, exelevel):
   逐条 IsValidInstance():
     key={tsa_50, gatherid=8, taskid=3} → 索引无 → 全部有效
-  GuageFile.InsertInstanceBatch(3条) → 磁盘写入成功
-  更新统计: f6035_t[3]={meter 50}, mptasksize[{50,3}]=3
+  GuageFile.InsertInstanceBatch(2条) → 磁盘写入成功
+  更新统计: f6035_t[3]={meter 50}, mptasksize[{50,3}]=2
   exelevel = EXCUTE_IMPORTANT
 ```
 
@@ -1087,15 +1082,12 @@ MessageQueue(MSG_MTR_TASK_UPDATE):
 ```
 gatherexe:
   收到 MessageQueue(ch=1) → 打开 RS485 GuageFile
-  → 读取 {I1,I2,I3} + 旧实例 → 逐条组帧:
+  → 读取 {I1,I2} + 旧实例 → 逐条组帧:
 
-    I1(splitoad=0x0101): CSD下标1,1个OAD → 0x00100200(正向有功)
+    I1(splitoad=0x0102): value[1..2] → 0x00100200、0x00200200
       组698帧 → RS485发送 → 表 3938..31 → 响应 → 结果入库
 
-    I2(splitoad=0x0201): CSD下标2,1个OAD → 0x00200200(反向有功)
-      组帧 → 发送 → 收 → 入库
-
-    I3(splitoad=0x0301): CSD下标3,1个OAD → 0x20000200(A相电压)
+    I2(splitoad=0x0301): value[3] → 0x20000200（电压）
       组帧 → 发送 → 收 → 入库
 
   → 通道完成, 等待下一条 IPC 消息
@@ -1113,11 +1105,10 @@ gatherexe:
   │  6012(每15分钟) + 6014(日冻结OAD) + 6011(RS485电表)     │
   │         │                                              │
   │         ▼                                              │
-  │  最小堆到期 → CreateInstanceBasic → SplitOad (3分片)    │
+  │  最小堆到期 → CreateInstanceBasic → SplitOad (2分片)    │
   │         │                                              │
   │         ▼                                              │
-  │  instancelist[0x00010001] = {I1(0x0101), I2(0x0201),   │
-  │                               I3(0x0301)}              │
+  │  instancelist[0x00010001] = {I1(0x0102), I2(0x0301)}   │
   │         │                                              │
   │         ▼                                              │
   │  去重 → GuageFile 写入 → MessageQueue.Send(ch=1)       │
@@ -1141,11 +1132,11 @@ gatherexe:
 **关键要点**:
 
 1. **完全解耦**: gathermng 和 gatherexe 无直接调用, 通过文件 + IPC 两个通道松耦合
-2. **splitoad 编码**: `(CSD偏移<<8)|OAD数量` → gatherexe 据此从方案中取 OAD 组帧, 无需传完整 OAD 列表
+2. **splitoad 编码**: `(起始下标<<8)|OAD数量` → gatherexe 据此从方案中取 OAD 组帧, 无需传完整 OAD 列表
 3. **时间窗**: exestarttm/exeendtm 告诉 gatherexe 数据时间范围。日冻结回退一个周期确保数据已冻结
 4. **去重**: key=(tsa,gatherid,taskid) + splitoad + 时间窗 → 防重复。重启后从 GuageFile 重建
 5. **非阻塞**: IPC_NOWAIT, gathermng 不等 gatherexe。实例已持久化, 不丢失
-6. **1任务→多实例**: 1任务 x 3分片 = 3实例。10个电表 → 30实例, 按 RS485/PLC/AC 通道分组入队
+6. **1任务→多实例**: 本例每表 2 片，每表生成 2 个实例。10 个电表 → 20 个实例, 按 RS485/PLC/AC 通道分组入队
 
 ---
 
@@ -1369,7 +1360,7 @@ MSG_MTR_TASK_UPDATE → 通知 gatherexe
 
 **优点**:
 - 简单: 无独立重试调度器，复用任务调度周期
-- 可靠: GuageFile 磁盘持久化，重启不丢
+- 进程重启可从 GuageFile 重载未过期实例；整机重启时只有持久化分区上的实例具备保留条件，/tmp 中的实例取决于实际挂载方式
 - 自动: 失败实例自然留在队列中，无需显式状态跟踪
 
 **缺点**:
@@ -1377,3 +1368,95 @@ MSG_MTR_TASK_UPDATE → 通知 gatherexe
 - 无最大重试次数限制（仅靠 expiretm 兜底）
 - 曲线补抄一次性生成所有回溯实例，可能瞬间产生大量实例（如日冻结补 30 天 × 96 点 = 2880 个实例）
 - 失败原因不区分（通信失败 vs 电表拒答 vs 数据无效），全部同等重试
+
+---
+
+## 补充与勘误：采集类型在 645-07 表上的抄读和存库
+
+前文把采集类型 3 写成“日冻结”、类型 4 写成“曲线”，容易误解。6014 方案的 gathertype 0～4 依次是采集当前数据、采集上第 N 次、按冻结时标采集、按时标间隔采集、补抄。实例的 freezetype 是另一字段，由记录型 CSD 首 OAD 决定：50020200 得到 2，50040200 得到 4。两者不能混用。
+
+### 实例、读帧、存库
+
+gathermng 结合 6012 任务、6014 方案、6011 电表档案生成 oopinstance_t。meterseq、tsa 定位电表；splitoad 指向数据 OAD，曲线分支可改成 0610... 等内部读项；exestarttm、exeendtm 表示目标时间窗；guagestartm、expiretm 控制可执行和过期时间。实例进入 GuageFile，再通知 gatherexe。见 gathermeter/gathermng/src/MeteringTaskHandle.cpp:78、:1193。
+
+gatherexe 根据实例和 OOPto64507Map.ini 选 645 DI，发送控制码 11 的读帧。普通 DI 帧只带 DI；06... 曲线 DI 帧才附加实例时标和条数。响应去掉 0x33 偏移后转换为 698 数据编码，由 MeteringItem64507::Write2DB 加入批处理，BatchDataProcessor 按 0x5000 + freezetype 选数据库类别并调用 ReplaceData。见 protocol64507.cpp:19、:196；MeteringItem64507.cpp:87；BatchDataProcessor.cpp:151、:249。
+
+### 五种采集类型对 07 表的影响
+
+- 0 采集当前数据：普通 OAD 读当前 DI，例如电压 OAD 20000200 默认映射 0201FF00。若采集项本身是冻结记录，仍由实例 freezetype 选冻结 DI。
+- 1 采集上第 N 次：现有普通 645-07 路径没有用 gathervalue 的 N 选择历史 DI，也没有把 N 放进普通读帧，不能据此认为取到了第 N 次历史值。
+- 2 按冻结时标采集：首 OAD 为 50020200 的负荷曲线任务有专门分支，可转为 0610...；普通日冻结 50040200 不走曲线分支。
+- 3 按时标间隔采集：负荷曲线分支按 gtherti 和实例时间窗算读取条数；普通 0506... 日冻结读帧不因此带时间或条数。
+- 4 补抄：FormRtryMtrInstance 按 gathervalue 回溯多个实例时间窗，生成时不查数据库缺哪天；时间窗变化不保证固定 DI 返回对应历史值。见 MeteringTaskHandle.cpp:1124-1191。
+
+### 05 日冻结与 06 负荷曲线
+
+05...、06... 是 645-07 电表的数据标识 DI，不是最终存库的 698 OAD。
+
+日冻结例子：CSD 首 OAD=50040200、相关 OAD=00100200（正向有功总电能），生成 freezetype=4、splitoad=00100200。默认映射中该 OAD 有 0001FF00 和 05060101；日冻结选择第二项 05060101。645 帧只带 DI，不带 exestarttm、gtherti 或条数。响应仍按 OAD 00100200 存到 5004 类数据库。若采集规则参数覆盖映射，实际 DI 以覆盖结果为准。见 OOPto64507Map.ini:26、MeteringItem64507.cpp:419、:586。
+
+曲线例子：首 OAD=50020200、相关 OAD=电压 20000200、gathertype=2 或 3。实例可转为内部 061001ff 等读项。06... 读帧加入 exestarttm 对应的起始时标；类型 3 按 gtherti 与时间窗算条数。响应拆条后按原 OAD 20000200 存到 5002 类数据库；第一条使用实例 exestarttm，此后逐条增加 gtherti。NewCurveDataProcess 解析响应中的 5 字节起始时标，但实际写库键使用实例时间。见 MeteringTaskHandle.cpp:320-435、protocol64507.cpp:71-88、MeteringItem64507.cpp:1244、:1530、:1538。
+
+### 数据库时标
+
+普通 645-07 写库时，starttime=instance.borntm，suctime=处理成功时的当前时间，savetime=CalSavetm 按 storetmtype 计算，field5.freezetime 是归档时标。普通当前值 freezetype=0 时，freezetime 通常取 instance.exestarttm；storetmtype=6 时取 savetime。storetmtype=1 的 savetime 取 exestarttm；gathertype=0 且 storetmtype=6 时亦取 exestarttm。见 MeteringItem64507.cpp:233-274、gathermeter/pub/util.cpp:1002。
+
+日冻结 freezetype=4 时，freezetime=exestarttm - exestarttm % SECONDS_IN_ONE_DAY。代码直接对 time_t 取模，是否等于设备本地日零点须结合设备时区核实。0610... 曲线每条数据通常使用临时实例的 exestarttm；storetmtype=6 时取对应 savetime。
+
+例如普通当前值实例 exestarttm=10:00，10:05 读成功，storetmtype=1，则 savetime=10:00、freezetime=10:00、suctime 约 10:05。此处 freezetime 是归档时标，不表示电表真的在 10:00 冻结。
+
+### 历史日冻结的限制
+
+日冻结采集类型填 2 或 3，实例有 exestarttm、exeendtm，存库也确实使用 exestarttm；但固定 DI 05060101 的读帧不带目标日期或间隔。若实例指向 12 月 8 日，表却返回该固定 DI 对应的最近冻结值，就可能以实例时标归档；额外冻结时标校验若启用，可能拦下不匹配数据，不能默认每条路径都有校验。
+
+类型 4 按天间隔、gathervalue=3 时生成基准日及前两日的实例，但当前 RetryItemProcess 一进入就 return 0，后面按回溯天数调整 0506... DI 的代码不可达。因此不能仅凭三个实例断言读到了三天的历史冻结值。见 MeteringItem64507.cpp:1664-1687。
+
+## 实例文件与重启后的恢复边界
+
+实例从 CMeteringTaskHandle 生成后，TaskManage 按通道交给 CInstancePool::InsertInstance。实例池先调用 IsValidInstance 过滤过期或重复项，再调用 CGuageFile::InsertInstanceBatch；后者对两个 GDBM 文件加写锁，逐条调用 CGuageFile::InsertInstance。插入函数递增实例 ID，以 ID 为键、整个 oopinstance_t 结构体为值调用 gdbm_store(GDBM_INSERT)。这里存的是**待执行实例**，不是抄回的电表数据。
+
+| 条件 | 实例文件 | 重启影响 |
+| --- | --- | --- |
+| 普通采集方案且 freezetype < 4 | /tmp/record_%4x.db | 仅进程重启通常可重载；若设备的 /tmp 是 tmpfs，整机重启或断电后文件消失 |
+| 其余实例，包括普通方案的日冻结 freezetype=4 | /mtdpart0/record_%4x.db | 位于持久化分区，整机重启后可重载未过期且未成功的实例，仍受文件损坏或清理逻辑影响 |
+
+%4x 是通道 ID 的十六进制格式。写入 /tmp 时，代码在 nInstanceID 上置 MEM_GUAGLE_FLAG=0x08000000；之后查询、更新状态和删除时根据此位选回 /tmp 或 /mtdpart0 文件。两个文件都用 GDBM 管理，GetGuageFile 会合并读出；gatherexe 的 CExcuteList::LoadInstance 跳过已成功或已过期实例，加载其余实例继续执行。
+
+因此“持久化”要分两层理解：文件让 gathermng 和 gatherexe 进程共享实例，进程重启时可恢复；只有 /mtdpart0 一侧具备通常意义上的掉电保留。仓库中未找到目标设备 /tmp 的明确挂载配置，整机重启是否清空仍以设备实际挂载为准，可在设备上查看 mount。若 /tmp 清空，原来尚未执行的短期实例不会由 GuageFile 自动恢复；调度器以后可以按任务周期生成新实例，但这不等于补回丢失时间窗的数据。
+
+设计上将高频、短生命周期的普通实例放 /tmp，可减少对 /mtdpart0 的频繁写入；把日冻结等较长期实例放持久化分区。这个分流是根据代码行为归纳的设计目的，并不表示 /tmp 实例有掉电保障。另须注意文件直接保存结构体原始字节，读取时检查 sizeof(oopinstance_t)，结构布局变化需要考虑兼容。
+
+代码位置：gathermeter/gathermng/src/TaskManage.cpp:189；gathermeter/gathermng/src/InstancePool.cpp:25、:58；gathermeter/pub/GuageFile.cpp:106、:119、:348、:712、:761；gathermeter/gatherexe/src/instanceoperator/CExcuteList.cpp:39。
+
+## 电能数组如何入库，主站如何读取单个费率
+
+以正向有功电能 `00100200` 为例。这里讨论的是普通采集结果的 SQLite 库，实例持久化使用的 GDBM 文件只存待执行任务。
+
+### 从 645-07 回包到 SQLite
+
+1. `OOPto64507Map.ini` 的 `[START MAP 00100200&00]` 把当前正向有功电能映射到 DI `0001FF00`。表一次返回总电能和各费率，每项是 4 字节 BCD，顺序是 `[总电能, 费率1, 费率2, …]`。
+2. `CMeterItem64507::CacheStoreItem()` 调 `MeteringItem::Datatrans()`，按回包顺序用 `Bcd2UDoubleLong()` 转成 698.45 的 `double-long-unsigned`。例如总电能 `1234.56 kWh`、费率 1 `100.25 kWh` 对应整数 `123456`、`10025`，倍率为 `0.01 kWh`。回包有多项时组为 `array`，再由 `GXHelpers::SetData()` 编码。
+3. `CBatchDataProcessor::CommitOne()` 按数据类型选库。当前值写 `/mtdpart0/DB3/meter_instant.db3`，普通日冻结写 `/mtdpart0/DB3/meter_dayfreeze.db3`。两库中正向有功电能的表名都是 `oad_00100200`。一行的 `DataSet` BLOB 保存整组编码后的数据，`DataSetLen` 是其字节长度。
+
+时间和测量点单独存列：`MpNo` 是测量点号，`SaveTime` 是保存时标，`StartTime` 是采集开始时标，`SucTime` 是采集成功时标，`FreezeTime` 是冻结时标。表以 `(MpNo, SaveTime, FreezeTime)` 为主键，批量写入走 `ReplaceData()`；主键相同时替换原记录。
+
+### 主站查库时如何只取费率 1
+
+| 请求中的数据列 OAD | 对完整电能数组的取值 |
+| --- | --- |
+| `00100200` | 整个数组：总电能及各费率 |
+| `00100201` | `Arr[0]`，总电能 |
+| `00100202` | `Arr[1]`，费率 1 |
+| `00100203` | `Arr[2]`，费率 2 |
+
+例如要读 50 号表某天的日冻结费率 1，主站发记录读取，记录对象用 `50040200`，记录选择条件指定电表和冻结时间，待读列填 `00100202`。集中器用 `00100202 & 0xFFFFFF00` 得到 `00100200`，在日冻结库按表号和时标查 `oad_00100200`。随后 `DataPostProcess()` 解码 BLOB，以请求 OAD 的最后一个字节为元素编号，取 `Arr[index - 1]`，把该元素单独编码进响应。这个过程读取已有记录，不发起一次新的抄表。
+
+代码边界：如果库中存的是标量，取数组元素的分支不会执行；如果数组非空但请求索引越界，这段代码的 `idx` 保持为 0，可能返回第一项。排查单费率读数时，应先确认库里有完整数组且索引有效。
+
+### 三种请求的区别
+
+- **主站查询已有记录**：采集方案保留 `00100200`，主站通过记录读取选列 `00100202`，从同一条保存记录中取费率 1。
+- **主站直接对集中器发普通 GET**：电能对象的属性 2 走集中器本地交流采样接口 `GetAcData()`，这条入口不按指定的电表和时标查采集库。
+- **采集方案配置 `00100202`**：对 645-07 表，默认映射改用 DI `00010100`，只向电表抄费率 1。普通批量写入仍将表名对应 OAD 的末字节清零；合并单项到已有数组的代码处于 `#if 0`。单项采集会以自己的数据写入同一张表，同一主键下可能替换整组数据，不能用它补齐原数组。
+
+源码：`gathermeter/meterpro/conf/OOPto64507Map.ini:26`；`gathermeter/meterpro/src/MeteringItem64507.cpp:185、438、635`；`gathermeter/meterpro/src/MeteringItem.cpp:79`；`gathermeter/meterpro/src/BatchDataProcessor.cpp:151、184、249`；`dblite/src/DBMeterRecord.cpp:21、419`；`parser/src/GXDLMSGather.cpp:634、824`；`parser/src/GXDLMSData.cpp:125`。

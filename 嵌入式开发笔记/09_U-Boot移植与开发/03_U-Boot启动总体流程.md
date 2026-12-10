@@ -13,7 +13,7 @@ Bootloader是在操作系统运行之前运行的一小段代码，用于将软�
 - 给Linux内核传参
 - 执行用户命令（如U-Boot命令）
 
-# U-Boot初始化阶段（老版本）
+# U-Boot传统初始化
 
 首先对开发板上的软硬件环境做进一步初始化，然后将Linux内核、设备树(dtb)、根文件系统(rootfs)从外部存储器（或网络）搬移到内存，然后跳转到Linux运行。Linux开始运行后先对系统环境做初始化，当系统启动完成后，Linux再从内存中（或网络）挂载根文件系统。
 
@@ -203,36 +203,85 @@ Tzsw @2111
    }
    ```
 
-## 6.板级初始化流程
+# 板级初始化流程
 
 > [!NOTE]
 >
 > 参考U-Boot源码根目录下的**README**。
 
-### 1.整体流程
+## 1.整体流程
 
 此流程为板卡预设的启动流程，是硬件板卡正常启动时应遵循的标准步骤。该启动流程对两类程序均适用 ——**SPL（Secondary Program Loader，二级程序加载器）** 和 **U-Boot proper（标准 U-Boot 程序）**，且二者需遵循相同规则。
 
 ```c
 //U-Boot（包括 SPL 和主 U-Boot）的板级初始化遵循统一规则，核心流程为：
-架构相关的start.S → lowlevel_init() → board_init_f() → （BSS 清除 + U-Boot镜像重定位） → board_init_r() → main_loop()
+start.S → lowlevel_init() → board_init_f() → Crt0.S（BSS 清除 + U-Boot镜像重定位） → board_init_r() → main_loop()
 
 //main_loop：uboot-主循环
 //起点：从架构 / CPU 专属的start.S开始（如ARMv7的arch/arm/cpu/armv7/start.S），这是汇编级别的启动入口。
 //核心目标：逐步搭建硬件环境（从最基础的执行条件到完整的内存 / 外设可用），最终进入 U-Boot 主循环处理命令和启动系统。
 ```
 
-### 2.BSS清除与重定位
+## 2.crt0.S
+
+### 1.BSS清除与重定位
 
 在 `board_init_f()` 完成后、`board_init_r()` 执行前，会**自动**进行两项关键操作：
 
 - **BSS 清除**
   清空未初始化的全局变量区域（确保全局变量初始值为 0）。
+  
 - **重定位**
   - **SPL**
     若定义 `CONFIG_SPL_STACK_R`，栈和 `global_data` 会被迁移到 `CONFIG_SPL_STACK_R_ADDR` 下方。
+    
   - **主 U-Boot**
     整个 U-Boot 镜像被重定位到DDR内存顶部。
+    
+### 2.SPL 栈的迁移
+
+  来源：commit `db910353`（Simon Glass，2015-03，committer Tom Rini）。
+
+  #### 1.产生背景
+
+SPL 运行于 SRAM，可用栈空间很小（受 `CONFIG_SPL_STACK` / `CONFIG_SYS_INIT_SP_ADDR` 限制）。而部分 SPL 功能对栈的需求较大，典型如 **MMC 子系统**与 **environment**，栈空间不足会导致栈溢出。
+
+  旧做法：将 `CONFIG_SPL_STACK` 指向 SDRAM，并在 **`board_init_f()` 之前完成 SDRAM 初始化**，以便使用该处的大栈。其代价是 SDRAM 初始化被放入 `lowlevel_init()`。
+
+#### 2.得出结论
+
+  Simon Glass 将其定性为对 `lowlevel_init()` 的滥用（abuse），commit message 原文：
+
+  > At present SPL uses a single stack, either CONFIG_SPL_STACK or CONFIG_SYS_INIT_SP_ADDR. Since some SPL features (such as MMC and environment) require a lot of stack, some boards set CONFIG_SPL_STACK to point into SDRAM. They then set up SDRAM very early, before board_init_f(), so that the larger stack can be used.
+  >
+  > This is an abuse of lowlevel_init(). That function should only be used for essential start-up code which cannot be delayed. An example of a valid use is when only part of the SPL code is visible/executable, and the SoC must be set up so that board_init_f() can be reached. It should not be used for SDRAM init, console init, etc.
+  >
+  > Add a CONFIG_SPL_STACK_R option, which allows the stack to be moved to a new address before board_init_r() is called in SPL.
+
+  1. `lowlevel_init()` 仅承担使执行能够到达 `board_init_f()` 所必需、且不可延迟的初始化。SDRAM 初始化、console 初始化均不属于此范畴。
+  2. 需要大栈时应采用下述方式：待 SDRAM 初始化完成后再迁移栈，无需提前配置 SDRAM。
+
+  #### 3.建议方法
+
+  新增两个 Kconfig 选项：
+
+  | 选项               | 作用                                              |
+  | ------------------ | ------------------------------------------------- |
+  | `SPL_STACK_R`      | 允许 SPL 在 `board_init_r()` 之前将栈迁移至新地址 |
+  | `SPL_STACK_R_ADDR` | 指定栈在 SDRAM 中的地址                           |
+
+关键时序：迁移发生在 **`board_init_f()` 完成之后、`board_init_r()` 执行之前**。因 SDRAM 正是在 `board_init_f()` 中完成初始化，待其就绪后再迁移栈即可，无需提前干预。
+
+  ```bash
+  start.S / lowlevel_init()    #仅完成最小初始化；不涉及 SDRAM / console；无栈、无 gd
+          ↓
+  board_init_f()               #初始化 SDRAM 与 UART；栈仍位于 SRAM；gd 可用
+          ↓
+  [crt0.S]  清 BSS
+          CONFIG_SPL_STACK_R   #定义时：栈与 global_data 迁移至 SPL_STACK_R_ADDR 之下
+          ↓
+  board_init_r()               #栈位于 SDRAM，MMC / env 可正常使用
+  ```
 
 ### 3.三大函数
 
@@ -295,88 +344,11 @@ Tzsw @2111
 | **资源限制** |               体积小，依赖 SRAM 运行，功能精简               |  功能丰富，依赖 SDRAM 运行，可使用全局变量   |
 |  **重定位**  |              栈和 `global_data` 可迁移到 SDRAM               |           整个镜像重定位到内存顶部           |
 
-### 5.SPL 栈的迁移（CONFIG_SPL_STACK_R）
-
-来源：commit `db910353`（Simon Glass，2015-03，committer Tom Rini）。
-
-#### 1.背景
-
-SPL 运行于 SRAM，可用栈空间很小（受 `CONFIG_SPL_STACK` / `CONFIG_SYS_INIT_SP_ADDR` 限制）。而部分 SPL 功能对栈的需求较大，典型如 **MMC 子系统**与 **environment**，栈空间不足会导致栈溢出。
-
-旧做法：将 `CONFIG_SPL_STACK` 指向 SDRAM，并在 **`board_init_f()` 之前完成 SDRAM 初始化**，以便使用该处的大栈。其代价是 SDRAM 初始化被放入 `lowlevel_init()`。
-
-#### 2.结论
-
-Simon Glass 将其定性为对 `lowlevel_init()` 的滥用（abuse），commit message 原文：
-
-> At present SPL uses a single stack, either CONFIG_SPL_STACK or CONFIG_SYS_INIT_SP_ADDR. Since some SPL features (such as MMC and environment) require a lot of stack, some boards set CONFIG_SPL_STACK to point into SDRAM. They then set up SDRAM very early, before board_init_f(), so that the larger stack can be used.
->
-> This is an abuse of lowlevel_init(). That function should only be used for essential start-up code which cannot be delayed. An example of a valid use is when only part of the SPL code is visible/executable, and the SoC must be set up so that board_init_f() can be reached. It should not be used for SDRAM init, console init, etc.
->
-> Add a CONFIG_SPL_STACK_R option, which allows the stack to be moved to a new address before board_init_r() is called in SPL.
-
-要点两条：
-
-1. `lowlevel_init()` 仅承担“使执行能够到达 `board_init_f()` 所必需、且不可延迟”的初始化。SDRAM 初始化、console 初始化均不属于此范畴。
-2. 需要大栈时应采用下述方式：待 SDRAM 初始化完成后再迁移栈，无需提前配置 SDRAM。
-
-#### 3.建议方法
-
-新增两个 Kconfig 选项：
-
-| 选项                | 作用                                              |
-| ------------------- | ------------------------------------------------- |
-| `SPL_STACK_R`       | 允许 SPL 在 `board_init_r()` 之前将栈迁移至新地址 |
-| `SPL_STACK_R_ADDR`  | 指定栈在 SDRAM 中的地址                            |
-
-关键时序：迁移发生在 **`board_init_f()` 完成之后、`board_init_r()` 执行之前**。因 SDRAM 正是在 `board_init_f()` 中完成初始化，待其就绪后再迁移栈即可，无需提前干预。
-
-```
-start.S / lowlevel_init()    仅完成最小初始化；不涉及 SDRAM / console；无栈、无 gd
-        ↓
-board_init_f()               初始化 SDRAM 与 UART；栈仍位于 SRAM；gd 可用
-        ↓
-[中间]  清 BSS
-        CONFIG_SPL_STACK_R 定义时：栈与 global_data 迁移至 SPL_STACK_R_ADDR 之下
-        ↓
-board_init_r()               栈位于 SDRAM，MMC / env 可正常使用
-```
-
-README 对应原文：
-
-> Here the BSS is cleared. For SPL, if CONFIG_SPL_STACK_R is defined, then at this point the stack and global_data are relocated to below CONFIG_SPL_STACK_R_ADDR.
-
-#### 4.实现
-
-`common/spl/spl.c` 新增 `spl_relocate_stack_gd()`：
-
-```
-ptr = CONFIG_SPL_STACK_R - sizeof(gd_t);
-ptr &= ~7;                  /* 8 字节对齐，ABI 要求 */
-将 global_data 复制到 new_gd；gd = new_gd;
-清 BSS；
-return 新栈位置；   /* 未定义 SPL_STACK_R 时返回 0，沿用原栈 */
-```
-
-`arch/arm/lib/crt0.S` 中的调用：
-
-```asm
-bl  spl_relocate_stack_gd
-cmp r0, #0
-movne sp, r0            /* 返回非 0 时切换栈指针 */
-```
-
-**返回 0 表示不迁移**，原有行为保持不变，因此该改动向后兼容，不影响既有板卡。后续补丁（2023）发现遗漏了 `gd->start_addr_sp` 的更新，需补充 `gd->start_addr_sp = ptr`，对齐方式亦改为 `roundup(sizeof(gd_t), 16)`。
-
-#### 5.影响
-
-该 commit 是 README 中 `lowlevel_init` 三条限制（不得配置 SDRAM / 使用 console、almost never needed）的**直接来源**。老 S3C2440 平台的做法与此规范相悖，但其没有 SPL、约束使然，最终因 `DM_SERIAL` 到期被移出 mainline。
-
 # DDR初始化流程
 
 ## 1.初始化时机
 
-DDR 尚未完成初始化时，CPU 没有可用的主存，只能运行在 SoC 内部容量有限的一小块 SRAM（OCRAM / iRAM）中。因此 DDR 的初始化必须发生在 SPL 阶段（在 `board_init_f()` 之前完成），由 SPL 完成 DDR 初始化后，再将完整版 U-Boot 加载到 DDR 中运行，最后跳转过去。
+DDR 尚未完成初始化时，CPU 没有可用的主存，只能运行在 SoC 内部容量有限的一小块 SRAM（OCRAM / iRAM）中。因此 DDR 的初始化必须发生在 SPL 阶段，由 SPL 完成 DDR 初始化后，再将完整版 U-Boot 加载到 DDR 中运行，最后跳转过去。
 
 ## 2.总体流程
 
@@ -424,13 +396,7 @@ DDR 尚未完成初始化时，CPU 没有可用的主存，只能运行在 SoC �
 | 软件训练     | U-Boot SPL 内运行校准代码                                        | 早期 SoC（i.MX6/7、AM335x、早期全志） |
 | DDR 固件训练 | 离线工具生成训练固件，SPL 加载固件，由固件完成 PHY 训练后返回寄存器值 | 现代 SoC（i.MX8/9、瑞芯微 RK35xx）   |
 
-在 DDR 固件训练方式中，U-Boot 不再手写训练逻辑，只负责加载 DDR Firmware；训练参数由 DDR 工具离线计算后固化成表，U-Boot 仅做回放。这是当前趋势——高频 DDR 的训练逻辑复杂且厂商保密，通常打包成固件交给 Bootloader 调用。
-
-## 4.与启动阶段的对应关系
-
-DDR 初始化发生在 SPL 阶段，对应 ATF 体系的 BL2，详见下文“EL 与 BL”一节。
-
-------
+在 DDR 固件训练方式中，U-Boot 不再手写训练逻辑，只负责加载 DDR Firmware；训练参数由 DDR 工具离线计算后固化成表，U-Boot 仅做回放。这是当前趋势——高频 DDR 的训练逻辑复杂且厂商保密，通常打包成固件交给 Bootloader 调用，比如RK3506的TPL固件。
 
 # U-Boot 重大更新
 

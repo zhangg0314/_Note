@@ -1053,6 +1053,18 @@ sudo systemctl status tshark-capture.service
 
 # 日志管理
 
+## 1.守护进程
+
+### 1.SysV系统
+
+在glibc 的 `syslog()` 实现中，默认目标就是 Unix domain socket `/dev/log`。程序调用 `syslog()` 或 `openlog()` 时，会尝试连接这个路径。谁在监听它，消息就进谁手里。在非 systemd 系统上，通常就是 `rsyslogd` 或 `syslogd` 自己创建并监听 `/dev/log`。
+
+### 2.systemd系统 
+
+在 systemd 系统上，systemd-journald` 会接管 `/dev/log`（通常做成一个指向 `/run/systemd/journal/dev-log` 的符号链接），**先收下所有通过 `syslog()` 发来的消息**。
+
+如果系统还希望让传统的 syslog 守护进程（比如 rsyslog）继续工作，journald 会通过另一个 socket **`/run/systemd/journal/syslog`** 把消息转发出去。rsyslog 的 `imuxsock` 模块在 systemd 环境下，默认或配置为去监听这个 `/run/systemd/journal/syslog`，而不是直接监听 `/dev/log`。
+
 ## 1.journalctl命令
 
 使用 `journalctl` 查看系统日志：
